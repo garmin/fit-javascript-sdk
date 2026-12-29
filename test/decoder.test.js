@@ -404,6 +404,62 @@ describe("Decoder Tests", () => {
 
             expect(messages.sessionMesgs[0].developerFields[0]).toBe(1234);
         });
+
+        describe("Malformed developer field definitions", () => {
+            const mesgDefinition = (localNum, globalMesgNum, fieldDefs, devFieldDefs = []) => {
+                const data = [0x40 | localNum | (devFieldDefs.length > 0 ? 0x20 : 0x00), 0x00, 0x00, ...uint16LE(globalMesgNum), fieldDefs.length];
+                fieldDefs.forEach((fieldDef) => data.push(...fieldDef));
+                if (devFieldDefs.length > 0) {
+                    data.push(devFieldDefs.length);
+                    devFieldDefs.forEach((devFieldDef) => data.push(...devFieldDef));
+                }
+                return data;
+            };
+
+            const addFileHeaderAndCrc = (dataSection) => {
+                const header = [0x0E, 0x20, 0xE8, 0x03, ...uint32LE(dataSection.length), 0x2E, 0x46, 0x49, 0x54];
+                header.push(...uint16LE(CRC.calculateCRC(header, 0, 12)));
+
+                const fileData = [...header, ...dataSection];
+                return [...fileData, ...uint16LE(CRC.calculateCRC(fileData, 0, fileData.length))];
+            };
+
+            // Builds a developer field description followed by two session messages that use it.
+            const buildDevDataFit = (fitBaseTypeId, devFieldSize, devFieldBytes) => {
+                const uint8 = FIT.BaseType.UINT8;
+                const data = [
+                    ...mesgDefinition(0, Profile.MesgNum.DEVELOPER_DATA_ID, [[3, 1, uint8]]),
+                    0x00, 0x00,
+                    ...mesgDefinition(1, Profile.MesgNum.FIELD_DESCRIPTION, [[0, 1, uint8], [1, 1, uint8], [2, 1, uint8]]),
+                    0x01, 0x00, 0x01, fitBaseTypeId,
+                    ...mesgDefinition(2, Profile.MesgNum.SESSION, [[253, 4, FIT.BaseType.UINT32Z | 0x80]], [[1, devFieldSize, 0]]),
+                ];
+                [1000, 2000].forEach((timestamp) => data.push(0x02, ...uint32LE(timestamp), ...devFieldBytes));
+                return addFileHeaderAndCrc(data);
+            };
+
+            test.each([
+                ["size is not a multiple of the base type size", FIT.BaseType.UINT16, 3, [0x01, 0x02, 0x03]],
+                ["size is not a multiple of a 4 byte base type size", FIT.BaseType.UINT32, 6, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06]],
+                ["size is zero", FIT.BaseType.UINT16, 0, []],
+            ])("When a developer field %s, the field should be skipped", (_, fitBaseTypeId, size, bytes) => {
+                const stream = Stream.fromByteArray(buildDevDataFit(fitBaseTypeId, size, bytes));
+                const { messages, errors } = new Decoder(stream).read();
+
+                expect(errors.length).toBe(0);
+                expect(messages.sessionMesgs.length).toBe(2);
+                messages.sessionMesgs.forEach((sessionMesg) => expect(sessionMesg.developerFields).toBeUndefined());
+            });
+
+            test("When a field description has an unsupported base type, the developer field should be skipped", () => {
+                const stream = Stream.fromByteArray(buildDevDataFit(0x1F, 2, [0x01, 0x02]));
+                const { messages, errors } = new Decoder(stream).read();
+
+                expect(errors.length).toBe(0);
+                expect(messages.sessionMesgs.length).toBe(2);
+                messages.sessionMesgs.forEach((sessionMesg) => expect(sessionMesg.developerFields).toBeUndefined());
+            });
+        });
     });
 
     describe("Component Expansion Tests", () => {
@@ -614,6 +670,18 @@ describe("Decoder Tests", () => {
             expect(messages.recordMesgs[0].distance).toBe(2)
             expect(messages.recordMesgs[1].distance).toBe(264)
             expect(messages.recordMesgs[2].distance).toBe(276)
+        });
+
+        test.for([
+            { description: "component field decoded before accumulated field", mesg: { cycles: 9, totalCycles: 19 } },
+            { description: "accumulated field decoded before component field", mesg: { totalCycles: 19, cycles: 9 } },
+        ])("Decoding an accumulated field alongside its component field does not throw when $description", ({ mesg }) => {
+            const { messages, errors } = encodeThenDecodeMesgs([{ mesgNum: Profile.MesgNum.RECORD, mesg }],);
+
+            expect(errors.length).toBe(0);
+            expect(messages.recordMesgs.length).toBe(1);
+            expect(messages.recordMesgs[0].cycles).toBe(9);
+            expect(messages.recordMesgs[0].totalCycles).toBe(19);
         });
     });
 
